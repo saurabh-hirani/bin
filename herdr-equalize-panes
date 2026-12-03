@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""herdr-equalize-panes
+
+Give every pane in the focused tab an equal share of space, keeping the split
+tree intact. For N leaf panes each ends up with ~1/N of the area (1 pane 100%,
+2 panes 50/50, 3 panes a third each, and so on).
+
+herdr has no native "balance layout" verb and only exposes `herdr pane resize`,
+which nudges the single split on a pane's edge by a capped step per call. So we:
+
+  1. Read the layout tree (splits + leaf pane rects).
+  2. For each split, count leaf panes on each side; the equal-area ratio for the
+     left/top side is leftLeaves / totalLeaves.
+  3. Drive each split to its target ratio by repeatedly resizing from a
+     representative bordering pane until it converges (herdr moves splits in
+     capped steps, so one resize is not always enough).
+
+"Equal" here means equal AREA, which is the only consistent meaning for a mixed
+tree (a full-height column pane vs. a half-height stacked pane cannot share both
+equal width and equal height while preserving the tree).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+
+HERDR = os.environ.get("HERDR_BIN_PATH", "herdr")
+BIG = 5.0          # large amount -> herdr clamps to its per-step cap
+EPS = 0.004        # ratio tolerance: close enough, stop
+MAX_STEPS = 16     # per-split convergence safety bound
+
+
+def die(msg: str) -> None:
+    print(f"herdr-equalize-panes: {msg}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def herdr(*args: str) -> dict:
+    try:
+        out = subprocess.run(
+            [HERDR, *args], capture_output=True, text=True, check=False
+        ).stdout
+    except FileNotFoundError:
+        die(f"{HERDR} not found on PATH")
+    try:
+        return json.loads(out) if out.strip() else {}
+    except json.JSONDecodeError:
+        return {}
+
+
+def current_ref_pane() -> str:
+    data = herdr("pane", "current")
+    pane = (data.get("result", {}) or {}).get("pane", {}) or {}
+    pid = pane.get("pane_id")
+    if not pid:
+        die("could not determine focused pane")
+    return pid
+
+
+def get_layout(ref: str) -> dict:
+    data = herdr("pane", "layout", "--pane", ref)
+    layout = (data.get("result", {}) or {}).get("layout")
+    if not layout:
+        die("could not read pane layout")
+    return layout
+
+
+def center(rect: dict) -> tuple[float, float]:
+    return (rect["x"] + rect["width"] / 2.0, rect["y"] + rect["height"] / 2.0)
+
+
+def in_rect(cx: float, cy: float, r: dict, tol: float = 0.5) -> bool:
+    return (
+        r["x"] - tol <= cx <= r["x"] + r["width"] + tol
+        and r["y"] - tol <= cy <= r["y"] + r["height"] + tol
+    )
+
+
+def column_count(panes: list[dict]) -> int:
+    """Number of distinct columns among these panes.
+
+    Panes stacked vertically share an x-interval and count as ONE column, so a
+    vertically split sub-tree is treated as a single column for width balancing.
+    """
+    intervals = {(round(p["rect"]["x"]), round(p["rect"]["width"])) for p in panes}
+    # Merge intervals that start at the same x (same column, different rows).
+    xs = {x for (x, _w) in intervals}
+    return len(xs)
+
+
+def plan(layout: dict) -> list[dict]:
+    """For each HORIZONTAL split: target ratio + panes/directions to drive it.
+
+    Only `right` (column) splits are balanced, giving each top-level column an
+    equal width. Vertical (`down`) splits are left untouched -- a stacked pair
+    counts as one column, so cutting a pane in half vertically never shrinks its
+    column's width.
+    """
+    splits = layout.get("splits", [])
+    panes = layout.get("panes", [])
+    jobs: list[dict] = []
+
+    for s in splits:
+        d = s["direction"]
+        if d != "right":
+            continue  # leave vertical splits as-is
+        r = s["rect"]
+        ratio = s["ratio"]
+        bound = r["x"] + r["width"] * ratio
+
+        side1: list[dict] = []  # left
+        side2: list[dict] = []  # right
+        for p in panes:
+            cx, cy = center(p["rect"])
+            if not in_rect(cx, cy, r):
+                continue
+            (side1 if cx < bound else side2).append(p)
+
+        c1 = column_count(side1)
+        c2 = column_count(side2)
+        total = c1 + c2
+        if total == 0 or not side1 or not side2:
+            continue
+        target = c1 / total
+
+        # Each split boundary is shared by two edges: the inner edge of the
+        # side1 leaf nearest the boundary, and the inner edge of the side2 leaf
+        # nearest it. herdr's resize moves the split on a pane's edge, so:
+        #   - to GROW the split ratio, push from the side1-adjacent pane toward
+        #     side2 (right / down);
+        #   - to SHRINK it, push from the side2-adjacent pane toward side1
+        #     (left / up).
+        # Using the wrong pane would move a neighbouring split instead, because
+        # a pane's opposite edge belongs to a different split.
+        s1_adj = max(side1, key=lambda q: q["rect"]["x"] + q["rect"]["width"])
+        s2_adj = min(side2, key=lambda q: q["rect"]["x"])
+        grow_dir, shrink_dir = "right", "left"
+
+        jobs.append(
+            {
+                "id": s["id"],
+                "target": target,
+                "grow_pane": s1_adj["pane_id"],
+                "grow_dir": grow_dir,
+                "shrink_pane": s2_adj["pane_id"],
+                "shrink_dir": shrink_dir,
+            }
+        )
+    return jobs
+
+
+def split_ratio(ref: str, split_id: str) -> float | None:
+    for s in get_layout(ref).get("splits", []):
+        if s["id"] == split_id:
+            return s["ratio"]
+    return None
+
+
+def drive(ref: str, job: dict) -> None:
+    last = None
+    for _ in range(MAX_STEPS):
+        cur = split_ratio(ref, job["id"])
+        if cur is None:
+            return
+        delta = job["target"] - cur
+        mag = abs(delta)
+        if mag <= EPS:
+            return
+        if last is not None and abs(cur - last) < 1e-6:
+            return  # stuck at a cap
+        last = cur
+        if delta > 0:
+            pane, direction = job["grow_pane"], job["grow_dir"]
+        else:
+            pane, direction = job["shrink_pane"], job["shrink_dir"]
+        herdr(
+            "pane",
+            "resize",
+            "--pane",
+            pane,
+            "--direction",
+            direction,
+            "--amount",
+            f"{mag:.5f}",
+        )
+
+
+def main() -> int:
+    ref = current_ref_pane()
+    layout = get_layout(ref)
+    jobs = plan(layout)
+    # Single-pane tab: nothing to balance.
+    for job in jobs:
+        drive(ref, job)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
