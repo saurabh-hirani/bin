@@ -1,0 +1,241 @@
+#!/bin/bash
+# Pick files or directories with fzf in a herdr-app popup and write the text to insert into the focused pane.
+
+set -eou pipefail
+
+usage() {
+  cat >&2 <<EOF
+Usage: $(basename "$0") --out FILE [options]
+
+Runs fzf from the current directory (the focused pane's cwd) and writes the text
+to insert into that pane to FILE. The herdr-app mod pastes it without pressing Enter.
+Port of tmux-file-picker for herdr-app (the old herdr-file-picker targets herdr 0.9).
+
+Options:
+  --out FILE         File that receives the result (required)
+  -g, --git-root     Search from the git repository root
+  -d, --directories  Pick directories instead of files
+  --zoxide           Pick directories from zoxide, then files inside them
+  --agent            Target pane runs a coding agent: write @path mentions
+  -h, --help         Show this help message
+
+Environment:
+  HERDR_FILE_PICKER_FILE_CMD  Command put before files (default: vim)
+  HERDR_FILE_PICKER_DIR_CMD   Command put before directories (default: cd)
+  HERDR_FILE_PICKER_FD_FLAGS  fd flags (default: -H --follow --type f|d --exclude .git)
+
+Examples:
+  $(basename "$0") --out /tmp/pick.txt --directories
+  $(basename "$0") --out /tmp/pick.txt --git-root
+EOF
+}
+
+# Popup terminals close on exit, so wait for Enter or the message is never seen.
+fail() {
+  echo "error=$*" >&2
+  if [[ -t 0 ]]; then
+    read -r -p "Press Enter to close" _ || true
+  fi
+  exit 1
+}
+
+check_prereqs() {
+  local missing=()
+  local cmd
+  for cmd in fzf "$@"; do
+    if ! command -v "$cmd" &>/dev/null; then
+      missing+=("$cmd")
+    fi
+  done
+  if [[ ${#missing[@]} -gt 0 ]]; then
+    fail "missing required commands: ${missing[*]}"
+  fi
+}
+
+select_zoxide_dirs() {
+  local preview='ls -ap --color=always {}'
+  if command -v tree &>/dev/null; then
+    preview='tree -C {} | head -n 30'
+  fi
+  # fzf exits non-zero on cancel; the caller treats empty output as cancelled.
+  zoxide query -l | fzf --multi --reverse --preview "$preview" || true
+}
+
+main() {
+  local out=""
+  local use_git_root=false
+  local use_zoxide=false
+  local select_dirs=false
+  local agent=false
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -h|--help) usage; exit 0 ;;
+      --out) out="${2:?--out needs a file}"; shift 2 ;;
+      -g|--git-root) use_git_root=true; shift ;;
+      -d|--directories) select_dirs=true; shift ;;
+      --zoxide) use_zoxide=true; shift ;;
+      --agent) agent=true; shift ;;
+      *) usage; fail "unknown option '$1'" ;;
+    esac
+  done
+
+  if [[ -z "$out" ]]; then
+    usage
+    exit 1
+  fi
+
+  local fd_cmd=""
+  if command -v fd &>/dev/null; then
+    fd_cmd="fd"
+  elif command -v fdfind &>/dev/null; then
+    fd_cmd="fdfind"
+  else
+    fail "missing required command: fd (or fdfind)"
+  fi
+  if $use_zoxide; then
+    check_prereqs zoxide
+  else
+    check_prereqs
+  fi
+
+  # The pane's directory, kept because the fzf step below changes directory.
+  local pane_dir="$PWD"
+  local file_cmd="${HERDR_FILE_PICKER_FILE_CMD:-vim}"
+  local dir_cmd="${HERDR_FILE_PICKER_DIR_CMD:-cd}"
+
+  # Truncate first so a cancelled pick never leaves stale text behind.
+  : > "$out"
+
+  local -a search_dirs=()
+  local git_root=""
+  local line dir
+
+  if $use_zoxide; then
+    local zoxide_out
+    zoxide_out=$(select_zoxide_dirs)
+    if [[ -z "$zoxide_out" ]]; then
+      exit 0
+    fi
+    while IFS= read -r line; do
+      if [[ -n "$line" ]]; then
+        search_dirs+=("$line")
+      fi
+    done <<<"$zoxide_out"
+  else
+    local search_dir="$pane_dir"
+    if $use_git_root; then
+      git_root=$(git -C "$search_dir" rev-parse --show-toplevel 2>/dev/null || true)
+      if [[ -z "$git_root" ]]; then
+        fail "--git-root used, but '$search_dir' is not inside a git repository"
+      fi
+      search_dir="$git_root"
+    fi
+    search_dirs=("$search_dir")
+  fi
+
+  for dir in "${search_dirs[@]}"; do
+    if [[ ! -d "$dir" ]]; then
+      fail "directory '$dir' does not exist"
+    fi
+  done
+
+  local -a fd_flags
+  local preview
+  if $select_dirs; then
+    read -r -a fd_flags <<<"${HERDR_FILE_PICKER_FD_FLAGS:--H --follow --type d --exclude .git}"
+    if command -v tree &>/dev/null; then
+      preview='tree -C {} | head -n 30'
+    else
+      preview='ls -ap --color=always {}'
+    fi
+  else
+    read -r -a fd_flags <<<"${HERDR_FILE_PICKER_FD_FLAGS:--H --follow --type f --exclude .git}"
+    if command -v bat &>/dev/null; then
+      preview='bat --style=numbers --color=always {}'
+    elif command -v batcat &>/dev/null; then
+      preview='batcat --style=numbers --color=always {}'
+    else
+      preview='cat {}'
+    fi
+  fi
+
+  local selected
+  if [[ ${#search_dirs[@]} -eq 1 ]]; then
+    # One directory: cd into it so fzf shows short relative paths.
+    # The directory was checked above, so a failed cd is a real error.
+    cd "${search_dirs[0]}" || fail "cannot cd to '${search_dirs[0]}'"
+    selected=$(
+      "$fd_cmd" "${fd_flags[@]}" |
+        fzf --multi --reverse --freeze-right=1 --tiebreak=index --preview "$preview" || true
+    )
+  else
+    selected=$(
+      "$fd_cmd" "${fd_flags[@]}" "${search_dirs[@]}" |
+        fzf --multi --reverse --freeze-right=1 --tiebreak=index --preview "$preview" || true
+    )
+  fi
+
+  # Cancelled. With zoxide the chosen directories are still used (tmux behaviour).
+  if [[ -z "$selected" ]] && ! $use_zoxide; then
+    exit 0
+  fi
+
+  local -a picked=()
+  while IFS= read -r line; do
+    if [[ -n "$line" ]]; then
+      picked+=("$line")
+    fi
+  done <<<"$selected"
+
+  local -a paths=()
+  local p
+  if $use_zoxide; then
+    if [[ ${#picked[@]} -eq 0 ]]; then
+      paths=("${search_dirs[@]}")
+    elif [[ ${#search_dirs[@]} -eq 1 ]]; then
+      for p in "${picked[@]}"; do
+        paths+=("${search_dirs[0]}/$p")
+      done
+    else
+      paths=("${picked[@]}")
+    fi
+  else
+    paths=("${picked[@]}")
+  fi
+
+  local text=""
+  local escaped
+  if $agent; then
+    printf -v text '@%s ' "${paths[@]}"
+  else
+    local -a quoted=()
+    if $use_git_root && $select_dirs && [[ -n "$git_root" ]]; then
+      # One absolute cd to the chosen directory, not "cd root && cd sub".
+      for p in "${paths[@]}"; do
+        printf -v escaped '%q' "$git_root/$p"
+        quoted+=("$escaped")
+      done
+      text="$dir_cmd $(printf '%s ' "${quoted[@]}")"
+    else
+      for p in "${paths[@]}"; do
+        printf -v escaped '%q' "$p"
+        quoted+=("$escaped")
+      done
+      local prefix="$file_cmd"
+      if $select_dirs; then
+        prefix="$dir_cmd"
+      fi
+      text="$prefix $(printf '%s ' "${quoted[@]}")"
+      # Git-root file picks are repo-relative: cd there first unless already at the root.
+      if $use_git_root && [[ -n "$git_root" && "$git_root" != "$pane_dir" ]]; then
+        printf -v escaped '%q' "$git_root"
+        text="cd $escaped && $text"
+      fi
+    fi
+  fi
+
+  printf '%s' "$text" > "$out"
+}
+
+main "$@"
