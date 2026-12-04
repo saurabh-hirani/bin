@@ -1,0 +1,50 @@
+#!/bin/bash
+# Run the command the herdr-app review-repos mod queued for this terminal, then forget it.
+
+set -eou pipefail
+
+usage() {
+  cat >&2 <<USAGE
+Usage: $(basename "$0")
+
+Runs the command queued by the herdr-app review-repos mod (backtick+G) for this
+herdr terminal, from ~/.config/herdr-app/data/review-repos/pending-\$HC_TERMINAL_ID.sh,
+and deletes the file first so it runs once. It prints the command on its own line
+before running it, so it can be copied and run again by hand. The mod types this short name into the
+shell instead of the full command, because each typed key costs about 30ms.
+
+Options:
+  -h, --help   Show this help message
+
+Examples:
+  $(basename "$0")
+USAGE
+}
+
+check_prereqs() {
+  if [[ -z "${HC_TERMINAL_ID:-}" ]]; then
+    echo "error=not_in_herdr_core msg=\"HC_TERMINAL_ID is not set\"" >&2
+    exit 1
+  fi
+}
+
+main() {
+  if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+    usage
+    exit 0
+  fi
+  check_prereqs
+
+  local pending="$HOME/.config/herdr-app/data/review-repos/pending-${HC_TERMINAL_ID}.sh"
+  if [[ ! -f "$pending" ]]; then
+    echo "error=nothing_queued file=$pending" >&2
+    exit 1
+  fi
+  local script
+  script="$(cat "$pending")"
+  rm -f "$pending"
+  printf '%s\n' "$script" >&2
+  exec /bin/bash -c "$script"
+}
+
+main "$@"

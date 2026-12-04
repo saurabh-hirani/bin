@@ -1,0 +1,229 @@
+#!/bin/bash
+# Pick a git repo from a saved list (or add one) and write its root to a file, for a diff review.
+
+set -eou pipefail
+
+DATA_DIR="${HERDR_REVIEW_REPOS_DIR:-$HOME/.config/herdr-app/data/review-repos}"
+OUT=""
+SESSION_FILE=""
+LIST="${HERDR_REVIEW_REPOS_FILE:-$DATA_DIR/global.txt}"
+
+usage() {
+  cat >&2 <<EOF
+Usage: $(basename "$0") --out FILE [options]
+
+Shows git repos with a dirty marker, and writes the chosen repo root to FILE.
+With --session, repos the agent edited this session (recorded by the pi session-repos
+extension in <session>.session.json) come first and are tagged "session"; saved repos
+(most recently used first) follow. With an empty list it goes straight to adding one.
+With --session each agent terminal has its own list; without it one global list is used.
+Meant to run in a herdr-app popup; the focused pane's directory is the start of the add list.
+
+The caller (the review-repos mod) reads FILE and opens the diff review there.
+FILE stays empty when you cancel.
+
+Keys in the list:
+  enter    write the highlighted repo to FILE and quit
+  ctrl-x   remove the highlighted repo from the saved list (session repos come back)
+  esc      quit
+
+Options:
+  --session ID   Keep the list per session, e.g. the focused agent terminal (t223)
+  --out FILE     File that receives the chosen repo root (required)
+  -h, --help     Show this help message
+
+Environment:
+  HERDR_REVIEW_REPOS_DIR    Folder of saved lists (default: ~/.config/herdr-app/data/review-repos)
+  HERDR_REVIEW_REPOS_FILE   One explicit list file; overrides --session
+
+Examples:
+  $(basename "$0") --out /tmp/repo.txt
+  $(basename "$0") --session t223 --out /tmp/repo.txt
+EOF
+}
+
+check_prereqs() {
+  local missing=()
+  local cmd
+  for cmd in fzf git jq zoxide; do
+    if ! command -v "$cmd" &>/dev/null; then
+      missing+=("$cmd")
+    fi
+  done
+  if [[ ${#missing[@]} -gt 0 ]]; then
+    echo "error=missing required commands: ${missing[*]}" >&2
+    exit 1
+  fi
+}
+
+# Popup terminals close on exit, so wait for Enter or the message is never seen.
+pause() {
+  read -r -p "Press Enter to continue" _ || true
+}
+
+repo_root() {
+  git -C "$1" rev-parse --show-toplevel 2>/dev/null || true
+}
+
+# Saved dirs that still exist, most recent first.
+load_list() {
+  local dir
+  if [[ ! -f "$LIST" ]]; then
+    return 0
+  fi
+  while IFS= read -r dir; do
+    if [[ -d "$dir" ]]; then
+      echo "$dir"
+    fi
+  done <"$LIST"
+}
+
+write_list() {
+  local tmp
+  mkdir -p "$(dirname "$LIST")"
+  tmp=$(mktemp)
+  cat >"$tmp"
+  mv "$tmp" "$LIST"
+}
+
+save_dir() {
+  local dir="$1"
+  {
+    echo "$dir"
+    load_list | grep -vxF "$dir" || true
+  } | write_list
+}
+
+remove_dir() {
+  local dir="$1"
+  { load_list | grep -vxF "$dir" || true; } | write_list
+}
+
+# Repos the agent edited this session, newest first, that still exist.
+session_repos() {
+  local dir
+  if [[ -z "$SESSION_FILE" || ! -f "$SESSION_FILE" ]]; then
+    return 0
+  fi
+  while IFS= read -r dir; do
+    if [[ -d "$dir" ]]; then
+      echo "$dir"
+    fi
+  done < <(jq -r '[.entries | group_by(.repo)[] | {repo: .[0].repo, at: (map(.at) | max)}]
+    | sort_by(.at) | reverse | .[].repo' "$SESSION_FILE" 2>/dev/null || true)
+}
+
+# One line per repo: "<marker><TAB><path><TAB><tag>". Marker is * when the repo has changes,
+# tag is "session" for repos edited this session. Session repos first, then saved ones.
+menu_lines() {
+  local dir changes marker tag
+  while IFS=$'\t' read -r tag dir; do
+    changes=$(git -C "$dir" --no-optional-locks status --porcelain 2>/dev/null || true)
+    marker=" "
+    if [[ -n "$changes" ]]; then
+      marker="*"
+    fi
+    printf '%s\t%s\t%s\n' "$marker" "$dir" "$tag"
+  done < <(
+    {
+      session_repos | awk '{ printf "session\t%s\n", $0 }'
+      load_list | awk '{ printf "saved\t%s\n", $0 }'
+    } | awk -F'\t' '!seen[$2]++'
+  )
+  printf '+\tadd dir...\n'
+}
+
+# Pick a dir (the pane's dir first, then zoxide) and print its git root.
+add_dir() {
+  local dir root
+  dir=$(
+    {
+      printf '%s\n' "$PWD"
+      zoxide query -l
+    } | awk '!seen[$0]++' |
+      fzf --reverse --prompt 'add dir> ' || true
+  )
+  if [[ -z "$dir" ]]; then
+    return 1
+  fi
+  root=$(repo_root "$dir")
+  if [[ -z "$root" ]]; then
+    echo "error=not inside a git repository: $dir" >&2
+    pause
+    return 1
+  fi
+  echo "$root"
+}
+
+# Save the repo, hand it to the caller through --out, and quit.
+pick_repo() {
+  local root="$1"
+  save_dir "$root"
+  echo "$root" >"$OUT"
+  exit 0
+}
+
+main() {
+  local session=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -h|--help) usage; exit 0 ;;
+      --session) session="${2:?--session needs an id}"; shift 2 ;;
+      --out) OUT="${2:?--out needs a file}"; shift 2 ;;
+      *) usage; echo "error=unknown option '$1'" >&2; exit 1 ;;
+    esac
+  done
+  check_prereqs
+
+  if [[ -z "$OUT" ]]; then
+    usage
+    echo "error=--out is required" >&2
+    exit 1
+  fi
+  # Truncate first so a cancelled pick never leaves a stale repo behind.
+  : >"$OUT"
+
+  if [[ -n "$session" && -z "${HERDR_REVIEW_REPOS_FILE:-}" ]]; then
+    if [[ ! "$session" =~ ^[A-Za-z0-9_.-]+$ ]]; then
+      echo "error=bad session id '$session'" >&2
+      exit 1
+    fi
+    LIST="$DATA_DIR/$session.txt"
+  fi
+  if [[ -n "$session" ]]; then
+    SESSION_FILE="$DATA_DIR/$session.session.json"
+  fi
+
+  local choice key line target root
+  while true; do
+    if [[ -z "$(load_list)" && -z "$(session_repos)" ]]; then
+      root=$(add_dir) || exit 0
+      pick_repo "$root"
+    fi
+
+    choice=$(
+      menu_lines | fzf --reverse --delimiter=$'\t' --expect=ctrl-x \
+        --header 'enter: review  ctrl-x: remove  *: has changes' || true
+    )
+    if [[ -z "$choice" ]]; then
+      exit 0
+    fi
+    key=$(sed -n 1p <<<"$choice")
+    line=$(sed -n 2p <<<"$choice")
+    if [[ -z "$line" ]]; then
+      continue
+    fi
+    target=$(cut -f2 <<<"$line")
+
+    if [[ "$line" == "+"$'\t'* ]]; then
+      root=$(add_dir) || continue
+      pick_repo "$root"
+    elif [[ "$key" == "ctrl-x" ]]; then
+      remove_dir "$target"
+    else
+      pick_repo "$target"
+    fi
+  done
+}
+
+main "$@"

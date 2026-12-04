@@ -1,0 +1,102 @@
+#!/bin/bash
+# Pick a file the pi agent edited this session and write its absolute path to a file.
+
+set -eou pipefail
+
+DATA_DIR="${HERDR_REVIEW_REPOS_DIR:-$HOME/.config/herdr-app/data/review-repos}"
+
+usage() {
+  cat >&2 <<USAGE
+Usage: $(basename "$0") --session ID --out FILE
+
+Lists the files the pi agent in herdr terminal ID edited this session, newest first,
+as recorded by the pi session-repos extension in <ID>.session.json. Files that no
+longer exist are skipped. The chosen file's absolute path is written to FILE; FILE
+stays empty when you cancel. The herdr-app session-files mod reads FILE and opens
+the file in nvim.
+
+Options:
+  --session ID   herdr terminal of the agent (e.g. t223)
+  --out FILE     File that receives the chosen path (required)
+  -h, --help     Show this help message
+
+Environment:
+  HERDR_REVIEW_REPOS_DIR   Folder of session records (default: ~/.config/herdr-app/data/review-repos)
+
+Examples:
+  $(basename "$0") --session t223 --out /tmp/file.txt
+USAGE
+}
+
+check_prereqs() {
+  local missing=()
+  local cmd
+  for cmd in fzf jq; do
+    if ! command -v "$cmd" &>/dev/null; then
+      missing+=("$cmd")
+    fi
+  done
+  if [[ ${#missing[@]} -gt 0 ]]; then
+    echo "error=missing required commands: ${missing[*]}" >&2
+    exit 1
+  fi
+}
+
+# Popup terminals close on exit, so wait for Enter or the message is never seen.
+pause() {
+  read -r -p "Press Enter to close" _ || true
+}
+
+# Edited files that still exist, newest first.
+session_files() {
+  local record="$1"
+  local file
+  while IFS= read -r file; do
+    if [[ -f "$file" ]]; then
+      echo "$file"
+    fi
+  done < <(jq -r '.entries | sort_by(.at) | reverse | .[].file' "$record" 2>/dev/null || true)
+}
+
+main() {
+  local session=""
+  local out=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -h|--help) usage; exit 0 ;;
+      --session) session="${2:?--session needs an id}"; shift 2 ;;
+      --out) out="${2:?--out needs a file}"; shift 2 ;;
+      *) usage; echo "error=unknown option '$1'" >&2; exit 1 ;;
+    esac
+  done
+  if [[ -z "$session" || -z "$out" ]]; then
+    usage
+    echo "error=--session and --out are required" >&2
+    exit 1
+  fi
+  if [[ ! "$session" =~ ^[A-Za-z0-9_.-]+$ ]]; then
+    echo "error=bad session id '$session'" >&2
+    exit 1
+  fi
+  check_prereqs
+
+  # Truncate first so a cancelled pick never leaves a stale path behind.
+  : >"$out"
+
+  local record="$DATA_DIR/$session.session.json"
+  local files
+  files=$(session_files "$record")
+  if [[ -z "$files" ]]; then
+    echo "info=no files edited in this session yet (terminal $session)" >&2
+    pause
+    exit 0
+  fi
+
+  local picked
+  picked=$(fzf --reverse --prompt 'file> ' --header 'enter: open in nvim' <<<"$files" || true)
+  if [[ -n "$picked" ]]; then
+    echo "$picked" >"$out"
+  fi
+}
+
+main "$@"
