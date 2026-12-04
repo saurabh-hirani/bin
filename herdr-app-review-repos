@@ -117,6 +117,8 @@ session_repos() {
 # changes, tag is "session" for repos edited this session. Session repos first, then saved.
 menu_lines() {
   local dir changes marker tag
+  # A variable, not \~: macOS /bin/bash 3.2 keeps the backslash in the replacement.
+  local tilde="~"
   while IFS=$'\t' read -r tag dir; do
     changes=$(git -C "$dir" --no-optional-locks status --porcelain 2>/dev/null || true)
     marker=" "
@@ -125,7 +127,7 @@ menu_lines() {
     fi
     # Field 1 is the full path (hidden, used on enter); field 2 is what fzf shows, padded
     # to fixed widths so the columns line up whatever the path length.
-    printf '%s\t%s  %-7s  %s\n' "$dir" "$marker" "$tag" "${dir/#$HOME/\~}"
+    printf '%s\t%s  %-7s  %s\n' "$dir" "$marker" "$tag" "${dir/#$HOME/$tilde}"
   done < <(
     {
       session_repos | awk '{ printf "session\t%s\n", $0 }'
