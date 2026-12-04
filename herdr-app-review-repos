@@ -113,8 +113,8 @@ session_repos() {
     | sort_by(.at) | reverse | .[].repo' "$SESSION_FILE" 2>/dev/null || true)
 }
 
-# One line per repo: "<marker><TAB><path><TAB><tag>". Marker is * when the repo has changes,
-# tag is "session" for repos edited this session. Session repos first, then saved ones.
+# One line per repo: "<path><TAB><marker>  <tag>  <~path>". Marker is * when the repo has
+# changes, tag is "session" for repos edited this session. Session repos first, then saved.
 menu_lines() {
   local dir changes marker tag
   while IFS=$'\t' read -r tag dir; do
@@ -123,14 +123,16 @@ menu_lines() {
     if [[ -n "$changes" ]]; then
       marker="*"
     fi
-    printf '%s\t%s\t%s\n' "$marker" "$dir" "$tag"
+    # Field 1 is the full path (hidden, used on enter); field 2 is what fzf shows, padded
+    # to fixed widths so the columns line up whatever the path length.
+    printf '%s\t%s  %-7s  %s\n' "$dir" "$marker" "$tag" "${dir/#$HOME/\~}"
   done < <(
     {
       session_repos | awk '{ printf "session\t%s\n", $0 }'
       load_list | awk '{ printf "saved\t%s\n", $0 }'
     } | awk -F'\t' '!seen[$2]++'
   )
-  printf '+\tadd dir...\n'
+  printf '%s\t%s  %-7s  %s\n' "+add" "+" "" "add dir..."
 }
 
 # Pick a dir (the pane's dir first, then zoxide) and print its git root.
@@ -202,7 +204,7 @@ main() {
     fi
 
     choice=$(
-      menu_lines | fzf --reverse --delimiter=$'\t' --expect=ctrl-x \
+      menu_lines | fzf --reverse --delimiter=$'\t' --with-nth=2 --expect=ctrl-x \
         --header 'enter: review  ctrl-x: remove  *: has changes' || true
     )
     if [[ -z "$choice" ]]; then
@@ -213,9 +215,9 @@ main() {
     if [[ -z "$line" ]]; then
       continue
     fi
-    target=$(cut -f2 <<<"$line")
+    target=$(cut -f1 <<<"$line")
 
-    if [[ "$line" == "+"$'\t'* ]]; then
+    if [[ "$target" == "+add" ]]; then
       root=$(add_dir) || continue
       pick_repo "$root"
     elif [[ "$key" == "ctrl-x" ]]; then
