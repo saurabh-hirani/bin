@@ -100,25 +100,22 @@ remove_dir() {
   { load_list | grep -vxF "$dir" || true; } | write_list
 }
 
-# Repos this session touched, newest first, that still exist: "<repo><TAB><marks>". Marks are
-# "e" (files edited), "w" (a git write ran), "r" (only git reads ran). A repo can have e and w.
+# Repos this session touched, newest first, that still exist: repos with files edited through
+# edit/write, plus repos the agent ran git in (reads or writes).
 session_repos() {
-  local dir marks
+  local dir
   if [[ -z "$SESSION_FILE" || ! -f "$SESSION_FILE" ]]; then
     return 0
   fi
-  while IFS=$'\t' read -r dir marks; do
+  while IFS= read -r dir; do
     if [[ -d "$dir" ]]; then
-      printf '%s\t%s\n' "$dir" "$marks"
+      echo "$dir"
     fi
   done < <(jq -r '
-    [ (.entries // [])[] | {repo, at, mark: "e"} ] +
-    [ (.git_ops // [])[] | {repo, at, mark: (if .kind == "write" then "w" else "r" end)} ]
+    [ (.entries // [])[], (.git_ops // [])[] | {repo, at} ]
     | group_by(.repo)[]
-    | { repo: .[0].repo, at: (map(.at) | max), marks: (map(.mark) | unique) }
-    | .marks |= (if (index("e") or index("w")) then map(select(. != "r")) else . end)
-    | [.at, .repo, (.marks | join(""))] | @tsv' "$SESSION_FILE" 2>/dev/null |
-    sort -r | cut -f2- || true)
+    | [(map(.at) | max), .[0].repo] | @tsv' "$SESSION_FILE" 2>/dev/null |
+    sort -r | cut -f2 || true)
 }
 
 C_RESET=$'\033[0m'
@@ -178,17 +175,16 @@ status_text() {
   done
 }
 
-# One line per repo: "<path><TAB><marks>  <branch>  <status>  <~path>", the visible part
-# coloured and padded so the columns line up. Session repos come first (path in bold), then
-# saved ones. Marks: ✎ files edited, ● git write ran, ○ only git reads ran.
+# One line per repo: "<path><TAB><branch>  <status>  <~path>", the visible part coloured and
+# padded so the columns line up. Session repos come first (path in bold), then saved ones.
 menu_lines() {
-  local dir tag marks info branch i pad_b pad_s path mark_text
+  local dir tag info branch i pad_b pad_s path
   # A variable, not \~: macOS /bin/bash 3.2 keeps the backslash in the replacement.
   local tilde="~"
-  local -a r_dir=() r_tag=() r_marks=() r_branch=() r_text=() r_width=()
+  local -a r_dir=() r_tag=() r_branch=() r_text=() r_width=()
   local max_b=0 max_s=0
 
-  while IFS=$'\t' read -r tag dir marks; do
+  while IFS=$'\t' read -r tag dir; do
     info=$(repo_status "$dir")
     if [[ -z "$info" ]]; then
       branch="?"
@@ -202,7 +198,6 @@ menu_lines() {
     fi
     r_dir+=("$dir")
     r_tag+=("$tag")
-    r_marks+=("$marks")
     r_branch+=("$branch")
     r_text+=("$STATUS_TEXT")
     r_width+=("$STATUS_WIDTH")
@@ -210,8 +205,8 @@ menu_lines() {
     if [[ $STATUS_WIDTH -gt $max_s ]]; then max_s=$STATUS_WIDTH; fi
   done < <(
     {
-      session_repos | awk -F'\t' '{ printf "session\t%s\t%s\n", $1, $2 }'
-      load_list | awk '{ printf "saved\t%s\t\n", $0 }'
+      session_repos | awk '{ printf "session\t%s\n", $0 }'
+      load_list | awk '{ printf "saved\t%s\n", $0 }'
     } | awk -F'\t' '!seen[$2]++'
   )
 
@@ -222,20 +217,7 @@ menu_lines() {
     if [[ "${r_tag[i]}" == "session" ]]; then
       path="${C_BOLD}${path}${C_RESET}"
     fi
-    # Two fixed columns: edit mark, then git mark (a write wins over reads).
-    mark_text=" "
-    if [[ "${r_marks[i]}" == *e* ]]; then
-      mark_text="${C_YELLOW}✎${C_RESET}"
-    fi
-    if [[ "${r_marks[i]}" == *w* ]]; then
-      mark_text+="${C_MAGENTA}●${C_RESET}"
-    elif [[ "${r_marks[i]}" == *r* ]]; then
-      mark_text+="${C_DIM}○${C_RESET}"
-    else
-      mark_text+=" "
-    fi
-    printf '%s\t%s  %s%s%s%*s  %s%*s  %s\n' "${r_dir[i]}" \
-      "$mark_text" \
+    printf '%s\t%s%s%s%*s  %s%*s  %s\n' "${r_dir[i]}" \
       "$C_GREEN" "${r_branch[i]}" "$C_RESET" "$pad_b" "" \
       "${r_text[i]}" "$pad_s" "" "$path"
   done
@@ -312,7 +294,7 @@ main() {
 
     choice=$(
       menu_lines | fzf --reverse --ansi --delimiter=$'\t' --with-nth=2 --expect=ctrl-x \
-        --header $'enter: review  ctrl-x: remove  bold: this session  ✎ edited  ● git write  ○ git read\n⇡ahead ⇣behind +staged !modified ?untracked ~conflict *stash' || true
+        --header $'enter: review  ctrl-x: remove  bold: this session\n⇡ahead ⇣behind +staged !modified ?untracked ~conflict *stash' || true
     )
     if [[ -z "$choice" ]]; then
       exit 0
