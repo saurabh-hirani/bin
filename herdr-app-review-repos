@@ -180,7 +180,7 @@ status_text() {
 
 # One line per repo: "<path><TAB><marks>  <branch>  <status>  <~path>", the visible part
 # coloured and padded so the columns line up. Session repos come first (path in bold), then
-# saved ones. Marks: ✎ files edited, ⎇ git write ran, ⎇ dimmed: only git reads ran.
+# saved ones. Marks: ✎ files edited, ● git write ran, ○ only git reads ran.
 menu_lines() {
   local dir tag marks info branch i pad_b pad_s path mark_text
   # A variable, not \~: macOS /bin/bash 3.2 keeps the backslash in the replacement.
@@ -228,9 +228,9 @@ menu_lines() {
       mark_text="${C_YELLOW}✎${C_RESET}"
     fi
     if [[ "${r_marks[i]}" == *w* ]]; then
-      mark_text+="${C_MAGENTA}⎇${C_RESET}"
+      mark_text+="${C_MAGENTA}●${C_RESET}"
     elif [[ "${r_marks[i]}" == *r* ]]; then
-      mark_text+="${C_DIM}⎇${C_RESET}"
+      mark_text+="${C_DIM}○${C_RESET}"
     else
       mark_text+=" "
     fi
@@ -312,7 +312,7 @@ main() {
 
     choice=$(
       menu_lines | fzf --reverse --ansi --delimiter=$'\t' --with-nth=2 --expect=ctrl-x \
-        --header $'enter: review  ctrl-x: remove  bold: this session  ✎ edited  ⎇ git write (dim: reads)\n⇡ahead ⇣behind +staged !modified ?untracked ~conflict *stash' || true
+        --header $'enter: review  ctrl-x: remove  bold: this session  ✎ edited  ● git write  ○ git read\n⇡ahead ⇣behind +staged !modified ?untracked ~conflict *stash' || true
     )
     if [[ -z "$choice" ]]; then
       exit 0
