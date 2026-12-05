@@ -12,7 +12,8 @@ usage() {
   cat >&2 <<EOF
 Usage: $(basename "$0") --out FILE [options]
 
-Shows git repos with a dirty marker, and writes the chosen repo root to FILE.
+Shows git repos with their branch and git status (the shell prompt's symbols, in colour),
+and writes the chosen repo root to FILE.
 With --session, repos the agent edited this session (recorded by the pi session-repos
 extension in <session>.session.json) come first and are tagged "session"; saved repos
 (most recently used first) follow. With an empty list it goes straight to adding one.
@@ -113,28 +114,110 @@ session_repos() {
     | sort_by(.at) | reverse | .[].repo' "$SESSION_FILE" 2>/dev/null || true)
 }
 
-# One line per repo: "<path><TAB><marker>  <tag>  <~path>". Marker is * when the repo has
-# changes, tag is "session" for repos edited this session. Session repos first, then saved.
+C_RESET=$'\033[0m'
+C_BOLD=$'\033[1m'
+C_DIM=$'\033[2m'
+C_RED=$'\033[31m'
+C_GREEN=$'\033[32m'
+C_YELLOW=$'\033[33m'
+C_BLUE=$'\033[34m'
+C_MAGENTA=$'\033[35m'
+C_CYAN=$'\033[36m'
+
+# Print "<branch> <ahead> <behind> <staged> <modified> <untracked> <conflicted> <stash>" for a
+# repo, or nothing when git fails. A detached HEAD prints its short commit as the branch.
+repo_status() {
+  local dir="$1"
+  local line stash
+  line=$(git -C "$dir" --no-optional-locks status --porcelain=v2 --branch 2>/dev/null | awk '
+    /^# branch\.oid / { oid = $3 }
+    /^# branch\.head / { head = $3 }
+    /^# branch\.ab / { a = substr($3, 2); b = substr($4, 2) }
+    /^[12] / { if (substr($2, 1, 1) != ".") s++; if (substr($2, 2, 1) != ".") m++ }
+    /^u / { c++ }
+    /^\? / { u++ }
+    END {
+      if (head == "") exit
+      if (head == "(detached)") head = "@" substr(oid, 1, 7)
+      printf "%s %d %d %d %d %d %d\n", head, a, b, s, m, u, c
+    }')
+  if [[ -z "$line" ]]; then
+    return 0
+  fi
+  stash=$(git -C "$dir" rev-list --walk-reflogs --count refs/stash 2>/dev/null || echo 0)
+  echo "$line $stash"
+}
+
+# Set STATUS_TEXT (coloured) and STATUS_WIDTH (visible columns) from the counts
+# ahead behind staged modified untracked conflicted stash. Zero counts are left out.
+# The width is counted by hand: printf padding would count the colour codes.
+status_text() {
+  local -a syms=("⇡" "⇣" "+" "!" "?" "~" "*")
+  local -a colors=("$C_CYAN" "$C_CYAN" "$C_YELLOW" "$C_RED" "$C_BLUE" "$C_RED" "$C_MAGENTA")
+  local -a counts=("$@")
+  local i n
+  STATUS_TEXT=""
+  STATUS_WIDTH=0
+  for ((i = 0; i < 7; i++)); do
+    n="${counts[i]}"
+    if [[ "$n" -gt 0 ]]; then
+      if [[ "$STATUS_WIDTH" -gt 0 ]]; then
+        STATUS_TEXT+=" "
+        STATUS_WIDTH=$((STATUS_WIDTH + 1))
+      fi
+      STATUS_TEXT+="${colors[i]}${syms[i]}${n}${C_RESET}"
+      STATUS_WIDTH=$((STATUS_WIDTH + 1 + ${#n}))
+    fi
+  done
+}
+
+# One line per repo: "<path><TAB><branch>  <status>  <~path>", the visible part coloured and
+# padded so the columns line up. Session repos come first (path in bold), then saved ones.
 menu_lines() {
-  local dir changes marker tag
+  local dir tag info branch i pad_b pad_s path
   # A variable, not \~: macOS /bin/bash 3.2 keeps the backslash in the replacement.
   local tilde="~"
+  local -a r_dir=() r_tag=() r_branch=() r_text=() r_width=()
+  local max_b=0 max_s=0
+
   while IFS=$'\t' read -r tag dir; do
-    changes=$(git -C "$dir" --no-optional-locks status --porcelain 2>/dev/null || true)
-    marker=" "
-    if [[ -n "$changes" ]]; then
-      marker="*"
+    info=$(repo_status "$dir")
+    if [[ -z "$info" ]]; then
+      branch="?"
+      status_text 0 0 0 0 0 0 0
+    else
+      # shellcheck disable=SC2086 # split the counts into separate arguments
+      set -- $info
+      branch="$1"
+      shift
+      status_text "$@"
     fi
-    # Field 1 is the full path (hidden, used on enter); field 2 is what fzf shows, padded
-    # to fixed widths so the columns line up whatever the path length.
-    printf '%s\t%s  %-7s  %s\n' "$dir" "$marker" "$tag" "${dir/#$HOME/$tilde}"
+    r_dir+=("$dir")
+    r_tag+=("$tag")
+    r_branch+=("$branch")
+    r_text+=("$STATUS_TEXT")
+    r_width+=("$STATUS_WIDTH")
+    if [[ ${#branch} -gt $max_b ]]; then max_b=${#branch}; fi
+    if [[ $STATUS_WIDTH -gt $max_s ]]; then max_s=$STATUS_WIDTH; fi
   done < <(
     {
       session_repos | awk '{ printf "session\t%s\n", $0 }'
       load_list | awk '{ printf "saved\t%s\n", $0 }'
     } | awk -F'\t' '!seen[$2]++'
   )
-  printf '%s\t%s  %-7s  %s\n' "+add" "+" "" "add dir..."
+
+  for ((i = 0; i < ${#r_dir[@]}; i++)); do
+    pad_b=$((max_b - ${#r_branch[i]}))
+    pad_s=$((max_s - r_width[i]))
+    path="${r_dir[i]/#$HOME/$tilde}"
+    if [[ "${r_tag[i]}" == "session" ]]; then
+      path="${C_BOLD}${path}${C_RESET}"
+    fi
+    printf '%s\t%s%s%s%*s  %s%*s  %s\n' "${r_dir[i]}" \
+      "$C_GREEN" "${r_branch[i]}" "$C_RESET" "$pad_b" "" \
+      "${r_text[i]}" "$pad_s" "" "$path"
+  done
+  printf '%s\t%s\n' "+add" "${C_DIM}+ add dir...${C_RESET}"
 }
 
 # Pick a dir (the pane's dir first, then zoxide) and print its git root.
@@ -206,8 +289,8 @@ main() {
     fi
 
     choice=$(
-      menu_lines | fzf --reverse --delimiter=$'\t' --with-nth=2 --expect=ctrl-x \
-        --header 'enter: review  ctrl-x: remove  *: has changes' || true
+      menu_lines | fzf --reverse --ansi --delimiter=$'\t' --with-nth=2 --expect=ctrl-x \
+        --header $'enter: review  ctrl-x: remove  bold: edited this session\n⇡ahead ⇣behind +staged !modified ?untracked ~conflict *stash' || true
     )
     if [[ -z "$choice" ]]; then
       exit 0
