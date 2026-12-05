@@ -119,7 +119,6 @@ session_repos() {
 }
 
 C_RESET=$'\033[0m'
-C_BOLD=$'\033[1m'
 C_DIM=$'\033[2m'
 C_RED=$'\033[31m'
 C_GREEN=$'\033[32m'
@@ -176,7 +175,7 @@ status_text() {
 }
 
 # One line per repo: "<path><TAB><branch>  <status>  <~path>", the visible part coloured and
-# padded so the columns line up. Session repos come first (path in bold), then saved ones.
+# padded so the columns line up. Session repos come first, then saved ones (path dimmed).
 menu_lines() {
   local dir tag info branch i pad_b pad_s path
   # A variable, not \~: macOS /bin/bash 3.2 keeps the backslash in the replacement.
@@ -214,8 +213,9 @@ menu_lines() {
     pad_b=$((max_b - ${#r_branch[i]}))
     pad_s=$((max_s - r_width[i]))
     path="${r_dir[i]/#$HOME/$tilde}"
-    if [[ "${r_tag[i]}" == "session" ]]; then
-      path="${C_BOLD}${path}${C_RESET}"
+    # Bold did not show in the person's font, so saved repos are dimmed instead.
+    if [[ "${r_tag[i]}" != "session" ]]; then
+      path="${C_DIM}${path}${C_RESET}"
     fi
     printf '%s\t%s%s%s%*s  %s%*s  %s\n' "${r_dir[i]}" \
       "$C_GREEN" "${r_branch[i]}" "$C_RESET" "$pad_b" "" \
@@ -294,7 +294,7 @@ main() {
 
     choice=$(
       menu_lines | fzf --reverse --ansi --delimiter=$'\t' --with-nth=2 --expect=ctrl-x \
-        --header $'enter: review  ctrl-x: remove  bold: this session\n⇡ahead ⇣behind +staged !modified ?untracked ~conflict *stash' || true
+        --header $'enter: review  ctrl-x: remove  dim: saved, not this session\n⇡ahead ⇣behind +staged !modified ?untracked ~conflict *stash\n ' || true
     )
     if [[ -z "$choice" ]]; then
       exit 0
