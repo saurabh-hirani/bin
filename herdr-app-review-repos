@@ -24,13 +24,18 @@ The caller (the review-repos mod) reads FILE and opens the diff review there.
 FILE stays empty when you cancel.
 
 Keys in the list:
-  enter    write the highlighted repo to FILE and quit
+  enter    write the highlighted repo to FILE and quit (with --lazygit: run lazygit in it,
+           then come back to the list)
   ctrl-x   remove the highlighted repo from the saved list (session repos come back)
   esc      quit
 
 Options:
   --session ID   Keep the list per session, e.g. the focused agent terminal (t223)
-  --out FILE     File that receives the chosen repo root (required)
+  --out FILE     File that receives the chosen repo root (required unless --lazygit)
+  --lazygit      On enter, run lazygit in the repo inside this popup; quitting it returns
+                 to the list. Nothing is written to FILE.
+  --add PATH     Add the git repo holding PATH to the saved list and exit (no picker).
+                 Repeatable. Paths outside a git repo are skipped with a warning.
   -h, --help     Show this help message
 
 Environment:
@@ -40,6 +45,7 @@ Environment:
 Examples:
   $(basename "$0") --out /tmp/repo.txt
   $(basename "$0") --session t223 --out /tmp/repo.txt
+  $(basename "$0") --session t223 --add ~/gitlab/entain/peng/some-repo
 EOF
 }
 
@@ -250,29 +256,34 @@ add_dir() {
 pick_repo() {
   local root="$1"
   save_dir "$root"
+  if $LAZYGIT; then
+    # lazygit takes over the popup; when it quits, the caller shows the list again.
+    lazygit -p "$root" || true
+    return 0
+  fi
   echo "$root" >"$OUT"
   exit 0
 }
 
 main() {
   local session=""
+  local -a add_paths=()
+  LAZYGIT=false
   while [[ $# -gt 0 ]]; do
     case "$1" in
       -h|--help) usage; exit 0 ;;
       --session) session="${2:?--session needs an id}"; shift 2 ;;
       --out) OUT="${2:?--out needs a file}"; shift 2 ;;
+      --lazygit) LAZYGIT=true; shift ;;
+      --add) add_paths+=("${2:?--add needs a path}"); shift 2 ;;
       *) usage; echo "error=unknown option '$1'" >&2; exit 1 ;;
     esac
   done
   check_prereqs
-
-  if [[ -z "$OUT" ]]; then
-    usage
-    echo "error=--out is required" >&2
+  if $LAZYGIT && ! command -v lazygit &>/dev/null; then
+    echo "error=missing required command: lazygit" >&2
     exit 1
   fi
-  # Truncate first so a cancelled pick never leaves a stale repo behind.
-  : >"$OUT"
 
   if [[ -n "$session" && -z "${HERDR_REVIEW_REPOS_FILE:-}" ]]; then
     if [[ ! "$session" =~ ^[A-Za-z0-9_.-]+$ ]]; then
@@ -285,16 +296,55 @@ main() {
     SESSION_FILE="$DATA_DIR/$session.session.json"
   fi
 
-  local choice key line target root
+  # --add: save repos without opening the picker (used by the task-plan skills).
+  if [[ ${#add_paths[@]} -gt 0 ]]; then
+    local p root
+    for p in "${add_paths[@]}"; do
+      p="${p/#\~/$HOME}"
+      # A file counts as its folder.
+      if [[ -f "$p" ]]; then
+        p=$(dirname "$p")
+      fi
+      if [[ ! -d "$p" ]]; then
+        echo "warn=not_a_directory path=$p" >&2
+        continue
+      fi
+      root=$(repo_root "$p")
+      if [[ -z "$root" ]]; then
+        echo "warn=not_in_git_repo path=$p" >&2
+        continue
+      fi
+      save_dir "$root"
+      echo "$root"
+    done
+    exit 0
+  fi
+
+  if [[ -z "$OUT" ]] && ! $LAZYGIT; then
+    usage
+    echo "error=--out is required" >&2
+    exit 1
+  fi
+  # Truncate first so a cancelled pick never leaves a stale repo behind.
+  if [[ -n "$OUT" ]]; then
+    : >"$OUT"
+  fi
+
+  local choice key line target root action
+  action="review"
+  if $LAZYGIT; then
+    action="lazygit"
+  fi
   while true; do
     if [[ -z "$(load_list)" && -z "$(session_repos)" ]]; then
       root=$(add_dir) || exit 0
       pick_repo "$root"
+      continue
     fi
 
     choice=$(
       menu_lines | fzf --reverse --ansi --delimiter=$'\t' --with-nth=2 --expect=ctrl-x \
-        --header $'enter: review  ctrl-x: remove  dim: saved, not this session\n⇡ahead ⇣behind +staged !modified ?untracked ~conflict *stash\n ' || true
+        --header "enter: $action  ctrl-x: remove  dim: saved, not this session"$'\n⇡ahead ⇣behind +staged !modified ?untracked ~conflict *stash\n ' || true
     )
     if [[ -z "$choice" ]]; then
       exit 0
